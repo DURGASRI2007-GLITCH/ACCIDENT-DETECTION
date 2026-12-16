@@ -1,0 +1,583 @@
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+#include <TinyGPSPlus.h>
+#include <math.h>
+
+// ==========================================
+// ESP32 PIN CONFIGURATION
+// ==========================================
+
+// MPU6050
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+// SW-420
+#define VIBRATION_PIN 19
+
+// Buzzer
+#define BUZZER_PIN 4
+
+// GPS NEO-6M
+#define GPS_RX 16
+#define GPS_TX 17
+
+// SIM800L
+#define SIM_RX 26
+#define SIM_TX 27
+
+// ==========================================
+// OBJECTS
+// ==========================================
+
+Adafruit_MPU6050 mpu;
+TinyGPSPlus gps;
+
+HardwareSerial GPS_Serial(2);
+HardwareSerial GSM_Serial(1);
+
+// ==========================================
+// USER SETTINGS
+// ==========================================
+
+// Change to the receiver's mobile number
+const char PHONE_NUMBER[] = "+91XXXXXXXXXX";
+
+// SW-420 output active state
+const int VIBRATION_ACTIVE = LOW;
+
+// Impact threshold in m/s^2
+const float IMPACT_THRESHOLD = 25.0;
+
+// SMS retry cooldown
+const unsigned long ALERT_COOLDOWN = 60000;
+
+// Sensor reading interval
+const unsigned long SENSOR_INTERVAL = 200;
+
+// GPS display interval
+const unsigned long GPS_INTERVAL = 2000;
+
+// Reset event after sensors stay normal
+const unsigned long RESET_INTERVAL = 3000;
+
+// ==========================================
+// VARIABLES
+// ==========================================
+
+bool mpuReady = false;
+bool gsmReady = false;
+
+bool accidentLatched = false;
+bool alertAttempted = false;
+
+unsigned long lastSensorRead = 0;
+unsigned long lastGPSPrint = 0;
+unsigned long lastAlertTime = 0;
+unsigned long normalStartTime = 0;
+
+float accelerationMagnitude = 0;
+
+bool vibrationDetected = false;
+bool impactDetected = false;
+
+// ==========================================
+// GPS READING
+// ==========================================
+
+void readGPS() {
+  while (GPS_Serial.available()) {
+    gps.encode(GPS_Serial.read());
+  }
+}
+
+// ==========================================
+// GSM COMMAND
+// ==========================================
+
+String gsmCommand(String command,
+                  unsigned long timeout = 3000) {
+
+  while (GSM_Serial.available()) {
+    GSM_Serial.read();
+  }
+
+  GSM_Serial.println(command);
+
+  String response = "";
+  unsigned long start = millis();
+
+  while (millis() - start < timeout) {
+
+    readGPS();
+
+    while (GSM_Serial.available()) {
+      response += (char)GSM_Serial.read();
+    }
+
+    if (response.indexOf("OK") >= 0 ||
+        response.indexOf("ERROR") >= 0) {
+      break;
+    }
+  }
+
+  Serial.print("GSM: ");
+  Serial.println(response);
+
+  return response;
+}
+
+// ==========================================
+// GPS LOCATION MESSAGE
+// ==========================================
+
+String createLocationMessage() {
+
+  String message = "VEHICLE ACCIDENT ALERT!\n";
+  message += "Possible accident detected.\n";
+
+  if (gps.location.isValid() &&
+      gps.location.age() < 30000) {
+
+    double latitude = gps.location.lat();
+    double longitude = gps.location.lng();
+
+    message += "\nLatitude: ";
+    message += String(latitude, 6);
+
+    message += "\nLongitude: ";
+    message += String(longitude, 6);
+
+    message += "\nGoogle Maps Location:\n";
+
+    message += "https://maps.google.com/?q=";
+    message += String(latitude, 6);
+    message += ",";
+    message += String(longitude, 6);
+
+  } else {
+
+    message += "\nGPS location unavailable.";
+  }
+
+  return message;
+}
+
+// ==========================================
+// SEND SMS
+// ==========================================
+
+bool sendSMS(String message) {
+
+  if (!gsmReady) {
+    Serial.println("GSM is not ready!");
+    return false;
+  }
+
+  Serial.println("\nPreparing SMS...");
+
+  String response = gsmCommand("AT+CMGF=1");
+
+  if (response.indexOf("OK") < 0) {
+    Serial.println("SMS mode failed!");
+    return false;
+  }
+
+  while (GSM_Serial.available()) {
+    GSM_Serial.read();
+  }
+
+  GSM_Serial.print("AT+CMGS=\"");
+  GSM_Serial.print(PHONE_NUMBER);
+  GSM_Serial.println("\"");
+
+  // Wait for SMS prompt
+  unsigned long start = millis();
+  bool promptReceived = false;
+
+  while (millis() - start < 10000) {
+
+    readGPS();
+
+    while (GSM_Serial.available()) {
+
+      char c = GSM_Serial.read();
+
+      if (c == '>') {
+        promptReceived = true;
+        break;
+      }
+    }
+
+    if (promptReceived) break;
+  }
+
+  if (!promptReceived) {
+    Serial.println("SMS prompt not received!");
+    return false;
+  }
+
+  GSM_Serial.print(message);
+
+  // CTRL + Z
+  GSM_Serial.write(26);
+
+  Serial.println("Sending SMS...");
+
+  String result = "";
+  start = millis();
+
+  while (millis() - start < 30000) {
+
+    readGPS();
+
+    while (GSM_Serial.available()) {
+      result += (char)GSM_Serial.read();
+    }
+
+    if (result.indexOf("+CMGS:") >= 0) {
+
+      Serial.println("SMS accepted by modem!");
+      Serial.println(result);
+      return true;
+    }
+
+    if (result.indexOf("ERROR") >= 0) {
+
+      Serial.println("SMS sending failed!");
+      Serial.println(result);
+      return false;
+    }
+  }
+
+  Serial.println("SMS sending timeout!");
+  return false;
+}
+
+// ==========================================
+// ACCIDENT ALERT
+// ==========================================
+
+void accidentAlert() {
+
+  Serial.println("\n==============================");
+  Serial.println("ACCIDENT ALERT ACTIVATED");
+  Serial.println("==============================");
+
+  String message = createLocationMessage();
+
+  Serial.println("\nSMS CONTENT:");
+  Serial.println(message);
+
+  bool success = sendSMS(message);
+
+  lastAlertTime = millis();
+  alertAttempted = true;
+
+  if (success) {
+    Serial.println("Alert submitted to GSM modem.");
+  } else {
+    Serial.println("Alert transmission failed.");
+  }
+}
+
+// ==========================================
+// SETUP
+// ==========================================
+
+void setup() {
+
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println("\n");
+  Serial.println("================================");
+  Serial.println("VEHICLE ACCIDENT ALERT SYSTEM");
+  Serial.println("================================");
+
+  pinMode(VIBRATION_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // Initialize I2C
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  // Initialize MPU6050
+  Serial.println("\nChecking MPU6050...");
+
+  if (mpu.begin()) {
+
+    mpuReady = true;
+
+    Serial.println("MPU6050 CONNECTED!");
+
+    mpu.setAccelerometerRange(
+      MPU6050_RANGE_8_G
+    );
+
+    mpu.setGyroRange(
+      MPU6050_RANGE_500_DEG
+    );
+
+    mpu.setFilterBandwidth(
+      MPU6050_BAND_21_HZ
+    );
+
+  } else {
+
+    Serial.println("MPU6050 NOT DETECTED!");
+  }
+
+  // Initialize GPS
+  GPS_Serial.begin(
+    9600,
+    SERIAL_8N1,
+    GPS_RX,
+    GPS_TX
+  );
+
+  Serial.println("GPS INITIALIZED!");
+
+  // Initialize GSM
+  GSM_Serial.begin(
+    9600,
+    SERIAL_8N1,
+    SIM_RX,
+    SIM_TX
+  );
+
+  delay(3000);
+
+  Serial.println("\nChecking SIM800L...");
+
+  // Check GSM communication
+  for (int i = 0; i < 10; i++) {
+
+    String response = gsmCommand("AT");
+
+    if (response.indexOf("OK") >= 0) {
+      gsmReady = true;
+      break;
+    }
+
+    delay(1000);
+  }
+
+  if (!gsmReady) {
+
+    Serial.println("SIM800L NOT RESPONDING!");
+
+  } else {
+
+    Serial.println("SIM800L CONNECTED!");
+
+    gsmCommand("ATE0");
+    gsmCommand("AT+CMGF=1");
+
+    // Check SIM card
+    String sim = gsmCommand("AT+CPIN?");
+
+    if (sim.indexOf("READY") < 0) {
+
+      gsmReady = false;
+      Serial.println("SIM CARD NOT READY!");
+
+    } else {
+
+      Serial.println("SIM CARD READY!");
+
+      // Check network registration
+      bool networkReady = false;
+
+      Serial.println("Checking GSM network...");
+
+      for (int i = 0; i < 60; i++) {
+
+        String status = gsmCommand("AT+CREG?");
+
+        if (status.indexOf(",1") >= 0 ||
+            status.indexOf(",5") >= 0) {
+
+          networkReady = true;
+          break;
+        }
+
+        delay(1000);
+      }
+
+      if (networkReady) {
+        Serial.println("GSM NETWORK REGISTERED!");
+      } else {
+        gsmReady = false;
+        Serial.println("GSM NETWORK NOT AVAILABLE!");
+      }
+    }
+  }
+
+  Serial.println("\n================================");
+  Serial.println("SYSTEM INITIALIZATION COMPLETE");
+  Serial.println("================================");
+
+  Serial.println("Commands:");
+  Serial.println("T = Send test SMS");
+  Serial.println("Waiting for sensor readings...");
+
+}
+
+// ==========================================
+// MAIN LOOP
+// ==========================================
+
+void loop() {
+
+  // Always read GPS
+  readGPS();
+
+  // Show GPS status and coordinates
+  if (millis() - lastGPSPrint >= GPS_INTERVAL) {
+
+    lastGPSPrint = millis();
+
+    if (gps.location.isValid() &&
+        gps.location.age() < 30000) {
+
+      Serial.println("\nGPS LOCATION FIXED!");
+
+      Serial.print("Latitude: ");
+      Serial.println(gps.location.lat(), 6);
+
+      Serial.print("Longitude: ");
+      Serial.println(gps.location.lng(), 6);
+
+      Serial.print("Google Maps: https://maps.google.com/?q=");
+      Serial.print(gps.location.lat(), 6);
+      Serial.print(",");
+      Serial.println(gps.location.lng(), 6);
+
+    } else {
+
+      Serial.println("\nGPS: Waiting for satellite fix...");
+    }
+  }
+
+  // ========================================
+  // MANUAL TEST SMS
+  // ========================================
+
+  if (Serial.available()) {
+
+    char command = Serial.read();
+
+    if (command == 'T' || command == 't') {
+
+      Serial.println("\nMANUAL SMS TEST STARTED");
+
+      String testMessage =
+        "TEST MESSAGE: ESP32 vehicle GPS alert system is working.";
+
+      testMessage += "\n";
+      testMessage += createLocationMessage();
+
+      sendSMS(testMessage);
+    }
+  }
+
+  // ========================================
+  // READ SENSORS EVERY 200 MS
+  // ========================================
+
+  if (millis() - lastSensorRead >= SENSOR_INTERVAL) {
+
+    lastSensorRead = millis();
+
+    // SW-420 vibration
+    int vibrationValue = digitalRead(VIBRATION_PIN);
+
+    vibrationDetected =
+      (vibrationValue == VIBRATION_ACTIVE);
+
+    Serial.print("Vibration: ");
+
+    Serial.println(
+      vibrationDetected ? "DETECTED" : "NORMAL"
+    );
+
+    // MPU6050 impact
+    impactDetected = false;
+
+    if (mpuReady) {
+
+      sensors_event_t acceleration;
+      sensors_event_t gyro;
+      sensors_event_t temperature;
+
+      mpu.getEvent(
+        &acceleration,
+        &gyro,
+        &temperature
+      );
+
+      float x = acceleration.acceleration.x;
+      float y = acceleration.acceleration.y;
+      float z = acceleration.acceleration.z;
+
+      accelerationMagnitude = sqrt(
+        x * x + y * y + z * z
+      );
+
+      Serial.print("Acceleration: ");
+      Serial.print(accelerationMagnitude);
+      Serial.println(" m/s^2");
+
+      if (accelerationMagnitude > IMPACT_THRESHOLD) {
+        impactDetected = true;
+      }
+    }
+
+    // Accident condition
+    bool accidentDetected =
+      vibrationDetected || impactDetected;
+
+    if (accidentDetected) {
+
+      normalStartTime = 0;
+
+      Serial.println("\n!!! ACCIDENT EVENT DETECTED !!!");
+
+      digitalWrite(BUZZER_PIN, HIGH);
+
+      if (!accidentLatched) {
+
+        accidentLatched = true;
+
+        if (gsmReady) {
+          accidentAlert();
+        } else {
+          Serial.println("GSM unavailable. SMS not sent.");
+        }
+      }
+
+    } else {
+
+      digitalWrite(BUZZER_PIN, LOW);
+
+      // Reset only after sensors remain normal
+      if (accidentLatched) {
+
+        if (normalStartTime == 0) {
+          normalStartTime = millis();
+        }
+
+        if (millis() - normalStartTime >= RESET_INTERVAL) {
+
+          accidentLatched = false;
+          alertAttempted = false;
+          normalStartTime = 0;
+
+          Serial.println("\nSystem reset. Ready again.");
+        }
+      }
+    }
+  }
+}
