@@ -4,31 +4,18 @@
 #include <TinyGPSPlus.h>
 #include <math.h>
 
-// ==========================================
-// ESP32 PIN CONFIGURATION
-// ==========================================
-
-// MPU6050
 #define SDA_PIN 21
 #define SCL_PIN 22
 
-// SW-420
 #define VIBRATION_PIN 19
 
-// Buzzer
-#define BUZZER_PIN 4
-
-// GPS NEO-6M
+#define BUZZER_PIN 
 #define GPS_RX 16
 #define GPS_TX 17
 
-// SIM800L
 #define SIM_RX 26
 #define SIM_TX 27
 
-// ==========================================
-// OBJECTS
-// ==========================================
 
 Adafruit_MPU6050 mpu;
 TinyGPSPlus gps;
@@ -36,34 +23,26 @@ TinyGPSPlus gps;
 HardwareSerial GPS_Serial(2);
 HardwareSerial GSM_Serial(1);
 
-// ==========================================
-// USER SETTINGS
-// ==========================================
 
-// Change to the receiver's mobile number
 const char PHONE_NUMBER[] = "+91XXXXXXXXXX";
 
-// SW-420 output active state
+
 const int VIBRATION_ACTIVE = LOW;
 
-// Impact threshold in m/s^2
+
 const float IMPACT_THRESHOLD = 25.0;
 
-// SMS retry cooldown
+
 const unsigned long ALERT_COOLDOWN = 60000;
 
-// Sensor reading interval
+
 const unsigned long SENSOR_INTERVAL = 200;
 
-// GPS display interval
+
 const unsigned long GPS_INTERVAL = 2000;
 
-// Reset event after sensors stay normal
-const unsigned long RESET_INTERVAL = 3000;
 
-// ==========================================
-// VARIABLES
-// ==========================================
+const unsigned long RESET_INTERVAL = 3000;
 
 bool mpuReady = false;
 bool gsmReady = false;
@@ -81,9 +60,7 @@ float accelerationMagnitude = 0;
 bool vibrationDetected = false;
 bool impactDetected = false;
 
-// ==========================================
-// GPS READING
-// ==========================================
+
 
 void readGPS() {
   while (GPS_Serial.available()) {
@@ -91,9 +68,7 @@ void readGPS() {
   }
 }
 
-// ==========================================
-// GSM COMMAND
-// ==========================================
+
 
 String gsmCommand(String command,
                   unsigned long timeout = 3000) {
@@ -127,9 +102,7 @@ String gsmCommand(String command,
   return response;
 }
 
-// ==========================================
-// GPS LOCATION MESSAGE
-// ==========================================
+
 
 String createLocationMessage() {
 
@@ -163,9 +136,7 @@ String createLocationMessage() {
   return message;
 }
 
-// ==========================================
-// SEND SMS
-// ==========================================
+
 
 bool sendSMS(String message) {
 
@@ -191,7 +162,7 @@ bool sendSMS(String message) {
   GSM_Serial.print(PHONE_NUMBER);
   GSM_Serial.println("\"");
 
-  // Wait for SMS prompt
+
   unsigned long start = millis();
   bool promptReceived = false;
 
@@ -219,7 +190,7 @@ bool sendSMS(String message) {
 
   GSM_Serial.print(message);
 
-  // CTRL + Z
+
   GSM_Serial.write(26);
 
   Serial.println("Sending SMS...");
@@ -254,9 +225,7 @@ bool sendSMS(String message) {
   return false;
 }
 
-// ==========================================
-// ACCIDENT ALERT
-// ==========================================
+
 
 void accidentAlert() {
 
@@ -281,9 +250,7 @@ void accidentAlert() {
   }
 }
 
-// ==========================================
-// SETUP
-// ==========================================
+
 
 void setup() {
 
@@ -300,10 +267,10 @@ void setup() {
 
   digitalWrite(BUZZER_PIN, LOW);
 
-  // Initialize I2C
+
   Wire.begin(SDA_PIN, SCL_PIN);
 
-  // Initialize MPU6050
+  
   Serial.println("\nChecking MPU6050...");
 
   if (mpu.begin()) {
@@ -329,7 +296,7 @@ void setup() {
     Serial.println("MPU6050 NOT DETECTED!");
   }
 
-  // Initialize GPS
+  
   GPS_Serial.begin(
     9600,
     SERIAL_8N1,
@@ -339,7 +306,7 @@ void setup() {
 
   Serial.println("GPS INITIALIZED!");
 
-  // Initialize GSM
+ 
   GSM_Serial.begin(
     9600,
     SERIAL_8N1,
@@ -351,7 +318,6 @@ void setup() {
 
   Serial.println("\nChecking SIM800L...");
 
-  // Check GSM communication
   for (int i = 0; i < 10; i++) {
 
     String response = gsmCommand("AT");
@@ -375,7 +341,7 @@ void setup() {
     gsmCommand("ATE0");
     gsmCommand("AT+CMGF=1");
 
-    // Check SIM card
+  
     String sim = gsmCommand("AT+CPIN?");
 
     if (sim.indexOf("READY") < 0) {
@@ -387,7 +353,7 @@ void setup() {
 
       Serial.println("SIM CARD READY!");
 
-      // Check network registration
+     
       bool networkReady = false;
 
       Serial.println("Checking GSM network...");
@@ -425,16 +391,12 @@ void setup() {
 
 }
 
-// ==========================================
-// MAIN LOOP
-// ==========================================
 
 void loop() {
 
-  // Always read GPS
   readGPS();
 
-  // Show GPS status and coordinates
+
   if (millis() - lastGPSPrint >= GPS_INTERVAL) {
 
     lastGPSPrint = millis();
@@ -461,9 +423,6 @@ void loop() {
     }
   }
 
-  // ========================================
-  // MANUAL TEST SMS
-  // ========================================
 
   if (Serial.available()) {
 
@@ -483,15 +442,13 @@ void loop() {
     }
   }
 
-  // ========================================
-  // READ SENSORS EVERY 200 MS
-  // ========================================
+  
 
   if (millis() - lastSensorRead >= SENSOR_INTERVAL) {
 
     lastSensorRead = millis();
 
-    // SW-420 vibration
+   
     int vibrationValue = digitalRead(VIBRATION_PIN);
 
     vibrationDetected =
@@ -503,7 +460,7 @@ void loop() {
       vibrationDetected ? "DETECTED" : "NORMAL"
     );
 
-    // MPU6050 impact
+   
     impactDetected = false;
 
     if (mpuReady) {
@@ -535,7 +492,7 @@ void loop() {
       }
     }
 
-    // Accident condition
+  
     bool accidentDetected =
       vibrationDetected || impactDetected;
 
@@ -562,7 +519,6 @@ void loop() {
 
       digitalWrite(BUZZER_PIN, LOW);
 
-      // Reset only after sensors remain normal
       if (accidentLatched) {
 
         if (normalStartTime == 0) {
